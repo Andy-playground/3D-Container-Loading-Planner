@@ -1,10 +1,11 @@
 {
   "name": "3d-container-loading-planner",
-  "version": "3.2.0",
-  "description": "3D container loading planner with extreme-point bin-packing",
+  "version": "3.4.0",
+  "description": "3D container loading planner with extreme-point bin-packing and two-phase search",
   "type": "module",
   "scripts": {
-    "test": "node tests/packer.test.js"
+    "test": "node tests/packer.test.js",
+    "bench": "node bench/run.js"
   },
   "license": "MIT"
 }

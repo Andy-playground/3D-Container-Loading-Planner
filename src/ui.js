@@ -769,6 +769,10 @@ export function renderStats(result, containerSpec, meta = {}) {
   if (meta.autoChosen && containerSpec) {
     containerLabel += ` × ${escapeHtml(containerSpec.label)} (${t('autoChosen')})`;
   }
+  // The search proved no plan can use fewer containers (count = lower bound).
+  if (result.search?.provenOptimal && result.search.lowerBound != null && containers.length) {
+    containerLabel += ` <span class="stat-proven">✓ ${t('provenOptimal')}</span>`;
+  }
   html += `<div><strong>${t('containersNeeded')}</strong>: ${containerLabel}</div>`;
   for (let i = 0; i < containers.length; i++) {
     const ct = containers[i];

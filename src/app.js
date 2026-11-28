@@ -5,10 +5,11 @@
 import {
   initScene, renderResult, setOpacity, setLabelsVisible, setCOGVisible,
   onBoxClick, onBoxHover, setCargoVisibility, setStepLimit, playStep,
-  getTotalSteps, captureImage,
+  getTotalSteps, captureImage, setRenderingPaused,
 } from './scene.js';
 import * as ui from './ui.js';
-import { pack, packAuto } from './packer.js';
+import { startPacking, stopPacking, cancelPacking } from './packClient.js';
+import * as packOverlay from './packOverlay.js';
 import { getContainer, getAllContainers } from './containers.js';
 import { getDemoData } from './demo.js';
 import { enrichResult } from './analytics.js';
@@ -27,26 +28,61 @@ function start() {
   initScene(document.getElementById('canvas'));
   ui.init();
 
-  function runPack() {
-    const state = ui.getState();
-    if (state.cargoTypes.length === 0) return null;
+  // The search runs off the main thread (src/packClient.js); the plan is only
+  // rendered once it has finished, with a loading overlay in between.
+  // Resolves { status: 'done' | 'empty' | 'superseded' | 'failed' }.
+  let currentRun = null;
 
-    const t0 = performance.now();
-    let result, container, meta = {};
+  function runPack() {
+    const run = packAndRender();
+    currentRun = run;
+    run.finally(() => { if (currentRun === run) currentRun = null; });
+    return run;
+  }
+
+  async function packAndRender() {
+    const state = ui.getState();
+    if (state.cargoTypes.length === 0) {
+      cancelPacking(); // a plan still being computed for the old cargo must not show up later
+      return { status: 'empty' };
+    }
+
+    const cargoTypes = state.cargoTypes.map((c) => ({ ...c }));
+    const options = { allowMultiContainer: true, maxContainers: 20 };
+    const meta = {};
+    let payload;
     if (state.containerId === ui.AUTO_CONTAINER_ID) {
-      const best = packAuto(state.cargoTypes, getAllContainers(), { allowMultiContainer: true, maxContainers: 20 });
-      if (!best) return null;
-      result = best.result;
-      container = best.containerSpec;
+      payload = { mode: 'auto', cargoTypes, containerSpecs: getAllContainers(), options };
       meta.autoChosen = true;
     } else {
-      container = getContainer(state.containerId);
-      if (!container) return null;
-      result = pack(state.cargoTypes, container, { allowMultiContainer: true, maxContainers: 20 });
+      const containerSpec = getContainer(state.containerId);
+      if (!containerSpec) {
+        cancelPacking();
+        return { status: 'empty' };
+      }
+      payload = { mode: 'single', cargoTypes, containerSpec, options };
     }
+
+    const job = packOverlay.begin(() => stopPacking());
+    setRenderingPaused(true);
+    let out;
+    try {
+      out = await startPacking(payload, { onProgress: (p) => packOverlay.update(job, p) });
+    } catch (err) {
+      console.error(err);
+      toast(t('packingFailed'), 'error');
+      return { status: 'failed' };
+    } finally {
+      if (packOverlay.isCurrent(job)) setRenderingPaused(false);
+      packOverlay.end(job);
+    }
+    if (out.status === 'superseded' || !out.result) return { status: out.status === 'superseded' ? 'superseded' : 'empty' };
+
+    const { result, containerSpec: container } = out;
     enrichResult(result, container);
-    const t1 = performance.now();
-    console.log(`Pack took ${(t1 - t0).toFixed(1)}ms`);
+    const s = result.search;
+    console.log(`Pack took ${out.elapsedMs.toFixed(0)}ms` +
+      (s ? ` (${s.passes} passes, best: ${s.strategy}, ended: ${out.endedBy === 'done' ? s.stoppedBy : out.endedBy})` : ''));
 
     meta.title = state.planTitle;
     meta.cargoTypes = state.cargoTypes; // snapshot the plan was packed from
@@ -61,7 +97,9 @@ function start() {
     }
     ui.renderStats(result, container, meta);
     resetSequenceBar();
-    return result;
+    if (out.endedBy === 'stopped') toast(t('packingStopped'), 'info');
+    if (out.endedBy === 'timeLimit') toast(t('packingTimeLimit'), 'info');
+    return { status: 'done', result };
   }
 
   // Nothing to pack: drop the previous plan and show the empty container.
@@ -77,12 +115,14 @@ function start() {
   }
 
   // Keep the 3D view, stats and exports in step with the plan.
-  function refreshPlan() {
-    if (!runPack()) resetPlan();
+  async function refreshPlan() {
+    const { status } = await runPack();
+    if (status === 'empty') resetPlan();
   }
 
-  ui.on('pack', () => {
-    if (!runPack()) toast(t('addAtLeastOne'), 'error');
+  ui.on('pack', async () => {
+    const { status } = await runPack();
+    if (status === 'empty') toast(t('addAtLeastOne'), 'error');
   });
 
   // Any edit to the cargo list or container re-packs automatically.
@@ -196,34 +236,42 @@ function start() {
   });
 
   // ===== Exports =====
-  function ensureResult() {
-    if (!lastResult && !runPack()) toast(t('addAtLeastOne'), 'error');
+  // With a finished plan the export runs right away (still inside the click,
+  // so the browser allows the download / print window); otherwise it waits
+  // for the plan first.
+  async function ensureResult() {
+    if (currentRun) await currentRun;
+    if (!lastResult) {
+      const { status } = await runPack();
+      if (status === 'empty') toast(t('addAtLeastOne'), 'error');
+    }
     return lastResult;
   }
+  const withResult = (fn) => async () => {
+    if (lastResult && !currentRun) return fn();
+    if (await ensureResult()) fn();
+  };
   // The plan title can be edited after packing — always export the current one.
   const exportMeta = () => ({ ...lastMeta, title: ui.getState().planTitle });
 
-  document.getElementById('exportTxtBtn')?.addEventListener('click', () => {
-    if (ensureResult()) exportTXT(lastResult, lastContainerSpec, exportMeta());
-  });
-  document.getElementById('exportCsvBtn')?.addEventListener('click', () => {
-    if (ensureResult()) exportCSV(lastResult, lastContainerSpec);
-  });
-  document.getElementById('exportPdfBtn')?.addEventListener('click', () => {
-    if (ensureResult()) {
-      exportPDF(lastResult, lastContainerSpec, {
-        ...exportMeta(),
-        snapshotDataUrl: captureImage(),
-      });
-    }
-  });
-  document.getElementById('exportPngBtn')?.addEventListener('click', () => {
-    if (!ensureResult()) return;
+  document.getElementById('exportTxtBtn')?.addEventListener('click', withResult(() => {
+    exportTXT(lastResult, lastContainerSpec, exportMeta());
+  }));
+  document.getElementById('exportCsvBtn')?.addEventListener('click', withResult(() => {
+    exportCSV(lastResult, lastContainerSpec);
+  }));
+  document.getElementById('exportPdfBtn')?.addEventListener('click', withResult(() => {
+    exportPDF(lastResult, lastContainerSpec, {
+      ...exportMeta(),
+      snapshotDataUrl: captureImage(),
+    });
+  }));
+  document.getElementById('exportPngBtn')?.addEventListener('click', withResult(() => {
     const a = document.createElement('a');
     a.href = captureImage();
     a.download = `loading-plan-${tsForFilename()}.png`;
     a.click();
-  });
+  }));
 
   // Export menu toggle
   const exportMenuBtn = document.getElementById('exportMenuBtn');

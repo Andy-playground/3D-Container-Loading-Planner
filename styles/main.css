@@ -859,6 +859,101 @@ input[type=range] { accent-color: var(--accent); }
 }
 
 /* ===== Responsive ===== */
+/* ===== Packing overlay — shown while the search runs ===== */
+#packOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 15; /* covers the work area: results appear only once the search is done */
+  background: var(--scrim); /* fallback: no color-mix before Chrome 111 / Safari 16.2 */
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  animation: fade-in 200ms ease;
+}
+#packOverlay[hidden] { display: none; }
+#packOverlay.leaving { animation: fade-out 180ms ease forwards; }
+.pack-card {
+  position: absolute;
+  top: 50%;
+  left: calc(50% + 11rem); /* centered within the free area right of the sidebar */
+  transform: translate(-50%, -50%);
+  width: min(22rem, calc(100% - 2rem));
+  padding: 1.25rem 1.25rem 1rem;
+  text-align: center;
+  background: var(--material-menu);
+  -webkit-backdrop-filter: blur(40px) saturate(180%);
+  backdrop-filter: blur(40px) saturate(180%);
+  border: 0.5px solid var(--separator);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-modal), inset 0 1px 0 var(--edge-highlight);
+}
+.pack-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: var(--track-title);
+}
+.pack-phase {
+  margin-top: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--label-secondary);
+}
+.pack-bar {
+  height: 0.375rem;
+  margin: 0.875rem 0 0.5rem;
+  overflow: hidden;
+  background: var(--fill-strong);
+  border-radius: 999px;
+}
+#packBarFill {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  border-radius: inherit;
+  transition: width 240ms ease;
+}
+.pack-meta {
+  min-height: 1.1em;
+  font-size: 0.75rem;
+  color: var(--label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+#packStopBtn { margin-top: 0.875rem; }
+
+/* Boxes dropping into a container, one after another. */
+.pack-anim {
+  position: relative;
+  width: 3.5rem;
+  height: 2.75rem;
+  margin: 0 auto 0.875rem;
+  border: 2px solid var(--label-tertiary);
+  border-top: none;
+  border-radius: 0 0 0.375rem 0.375rem;
+}
+.pack-anim span {
+  position: absolute;
+  width: calc(50% - 3px);
+  height: calc(50% - 3px);
+  border-radius: 3px;
+  background: var(--accent);
+  opacity: 0;
+  animation: pack-drop 2.4s var(--ease-enter) infinite;
+}
+.pack-anim span:nth-child(1) { left: 2px; bottom: 2px; }
+.pack-anim span:nth-child(2) { right: 2px; bottom: 2px; background: var(--green); animation-delay: 0.3s; }
+.pack-anim span:nth-child(3) { left: 2px; top: 2px; background: var(--orange); animation-delay: 0.6s; }
+.pack-anim span:nth-child(4) { right: 2px; top: 2px; animation-delay: 0.9s; }
+@keyframes pack-drop {
+  0% { opacity: 0; transform: translateY(-1.75rem); }
+  15%, 75% { opacity: 1; transform: none; }
+  90%, 100% { opacity: 0; transform: none; }
+}
+@keyframes pack-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.stat-proven { color: var(--green); font-weight: 600; }
+
 @media (max-width: 900px) {
   #main { display: flex; flex-direction: column; }
   #canvasWrap { position: relative; inset: auto; flex: 1; min-height: 40vh; }
@@ -874,6 +969,7 @@ input[type=range] { accent-color: var(--accent); }
   }
   #stats { text-align: left; margin-left: 0; width: 100%; }
   .tb-sep { display: none; }
+  .pack-card { left: 50%; }
   #seqBar {
     left: 50%;
     min-width: 0;
@@ -890,6 +986,7 @@ input[type=range] { accent-color: var(--accent); }
   .toast.leaving { animation: fade-out 160ms ease forwards; }
   .modal { animation: fade-in 160ms ease; }
   #detailsPanel { animation: fade-in 160ms ease; }
+  .pack-anim span { transform: none; animation: pack-pulse 1.6s ease-in-out infinite; }
   .dropdown-content {
     transform: none;
     transition: opacity 120ms ease, visibility 0s linear 120ms;
@@ -901,8 +998,12 @@ input[type=range] { accent-color: var(--accent); }
 /* ===== Reduced transparency — frostier, solid surfaces ===== */
 @media (prefers-reduced-transparency: reduce) {
   #topbar, #sidebar, #seqBar, #detailsPanel, .toast, .modal,
-  .dropdown-content, #dropOverlay .drop-hint {
+  .dropdown-content, #dropOverlay .drop-hint, .pack-card {
     background: var(--surface-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  #packOverlay {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
