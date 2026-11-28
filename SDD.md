@@ -351,36 +351,40 @@ interface LoadingPlan {
 
 ## 8. 演算法設計
 
-### 8.1 主演算法：Extreme-Point Heuristic + FFD
+### 8.1 主演算法：Extreme-Point Heuristic + 策略組合搜尋（v3.3）
+
+一次「排法」（pass）是貪婪建構：排序一次，每箱放在第一個可行的極點。單次排法沒有前瞻，品質會隨貨物組合大幅波動，因此 `pack` 對同一份貨跑多種排法並保留最好的方案（§8.5）。研究過程與基準測試見 `docs/OPTIMIZATION_STUDY.md`。
 
 **Pre-processing**：
 1. 展開 `quantity` 為個別 box instance
-2. 依 `priority` 分組：urgent → normal → lifo
-3. 組內依 `max(L,W,H) × volume` 由大到小排序（FFD）
+2. 依 `priority` 分組：urgent → normal → lifo（所有排法都遵守）
+3. 組內依該排法的排序鍵由大到小排序（預設體積，即 FFD）
 
-**Main loop**（每個 container）：
+**Main loop**（每個 container，單次排法）：
 ```
-EP = [{x:0, y:0, z:0}]                  // 初始極點
+EP = [{x:0, y:0, z:0}]                  // 初始極點，依排法的極點順序保持有序
 placed = []
 for each box in sortedBoxes:
-    for each orientation in validOrientations(box):
-        for each ep in EP (sorted by z, y, x ASC):
+    for each ep in EP:                   // 預設 floor 順序：z → x → y 由小到大
+        for each orientation in validOrientations(box):   // 依排法的方向偏好
             if canPlace(ep, orientation, placed, container):
                 place(box at ep, orientation)
-                EP = updateExtremePoints(EP, box, ep)
+                EP = updateExtremePoints(EP, box)
                 break
         if placed: break
-    if not placed: skip → 開新 container
+    if not placed: 留給下一個 container
 ```
 
 **`canPlace` 檢查項目**：
 1. **邊界**：`ep + dims ≤ container.internal`
-2. **碰撞**：與 `placed[]` 任何 box 之 AABB 不相交
-3. **支撐**：`z=0` 或 `supportArea/baseArea ≥ supportRatioMin`
-4. **頂壓**：對所有下方支撐者，加上自身重量後 ≤ 其 `maxLoadOnTopKg`
-5. **層數**：自頂向下計算，總層數 ≤ `maxStackLayers`
-6. **重量**：container 已用重量 + 自身 ≤ `payloadKg`
-7. **方向**：`thisSideUp` 限制 pitch/roll = 0
+2. **碰撞**：與 `placed[]` 任何 box 之 AABB 不相交（以空間格網只查附近的箱子）
+3. **LIFO**：lifo 貨與櫃門（+X）之間不得有非 lifo 貨
+4. **支撐**：`z=0` 或 `supportArea/baseArea ≥ supportRatioMin`
+5. **層數**：1 + 最高支撐者層數 ≤ `maxStackLayers`
+6. **頂壓**：整條支撐鏈上每個箱子，加上自身重量後 ≤ 其 `maxLoadOnTopKg`（保守：每層都承擔全重）
+7. **上方既有箱（v3.3）**：若新箱頂面正好貼住已放箱子的底面（塞進懸空處），上方整疊的重量也壓在新箱與其支撐鏈上，上方各箱層數也隨之改變，全部一併驗證
+8. **重量**：container 已用重量 + 自身 ≤ `payloadKg`（迴圈開頭檢查）
+9. **方向**：`thisSideUp` 限制 pitch/roll = 0（由 `validOrientations` 產生）
 
 ### 8.2 Extreme Point 更新規則
 
@@ -389,12 +393,13 @@ for each box in sortedBoxes:
 - `(x, y+W, z)` — 沿 Y 推進
 - `(x, y, z+H)` — 沿 Z 推進（堆疊）
 - 同時移除被覆蓋的舊 EP
+- 新點若落在既有箱子內部，或任一軸剩餘空間小於所有箱子的最小邊，則不加入（必定無法使用的「死點」）
 
 ### 8.3 多貨櫃展開
 
-當所有 EP 嘗試後仍無法放入當前 container，觸發新 container：
-- 預設使用相同 type
-- 進階：嘗試其他可用 container type（最佳尺寸選擇）
+當所有 EP 嘗試後仍無法放入當前 container，剩餘貨物進入下一個同型 container；若某一櫃連一箱都放不下（全部超尺寸或超重）就停止，不產生空櫃。搜尋時另有「逐櫃最佳化」：每一櫃都挑裝最多體積的排法，再繼續下一櫃（§8.5）。
+
+`packAuto` 評比所有櫃型：先各跑一次預設排法排名，再讓前 3 名平分搜尋預算。評分：未裝箱數少 → 櫃數少 → 平均體積利用率高。
 
 ### 8.4 Self-test（5 案例）
 
@@ -406,7 +411,20 @@ for each box in sortedBoxes:
 | T4 | 易碎品不可堆疊 | maxStackLayers=1 |
 | T5 | 多貨櫃自動展開 | multi-bin |
 
-執行方式：`node tests/packer.test.js`，全 PASS 才允許 commit。
+執行方式：`npm test`（`node tests/packer.test.js`），全 PASS 才允許 commit。品質基準：`npm run bench`（§8.5）。
+
+### 8.5 策略組合搜尋（v3.3）
+
+| 維度 | 選項 |
+|---|---|
+| 排序鍵 | 體積（預設）、高度、底面積、最長邊、固定種子的體積隨機擾動（每 SKU 一個係數） |
+| 極點順序 | `floor`（z→x→y，預設）、`wall`（x→z→y，由內往門逐面牆）、`column`（x→y→z） |
+| 方向偏好 | 原方向優先（預設）、旋轉方向優先 |
+
+- 預設排法（= v3.2 唯一的排法）永遠第一個跑；比較規則為「未裝體積少 → 未裝箱數少 → 櫃數少」，只有嚴格更好才取代，所以搜尋結果不會比單次排法差。
+- 產生相同箱序、相同極點順序與方向偏好的排法只跑一次。
+- 預算以確定性的「工作量」計算（每次極點嘗試、每次格網查詢），不以毫秒計算，同一份貨在任何電腦上都得到同一個方案。預設 3,600 萬單位，最慢的情境約 1 秒；多櫃時一半給逐櫃最佳化。
+- `pack(cargo, spec, { search: false })` 只跑預設排法；`searchWork`、`maxPasses` 可調整預算。
 
 ---
 
@@ -564,6 +582,12 @@ Total Items: 243
 - [x] M6-3: 修改貨物或貨櫃後自動重新裝載
 - [x] M6-4: JSON／localStorage 匯入驗證（貨物 ID、自訂貨櫃尺寸）
 - [x] M6-5: CSV 支援引號內換行與旋轉／支撐比例／聚集欄位
+
+### Phase 7: 演算法品質一致性（v3.3）
+- [x] M7-1: 策略組合搜尋（排序 × 極點順序 × 方向偏好 + 逐櫃最佳化），保證不劣於單次排法（§8.5）
+- [x] M7-2: 修正塞進懸空處的箱子未檢查承重與層數（§8.1 第 7 項）
+- [x] M7-3: 空間格網、死點剔除、失敗記憶，單次排法最多快 15 倍且結果不變
+- [x] M7-4: 14 個產業情境基準測試、下界與獨立驗證器（`bench/`，`npm run bench`）
 
 ### Future（無排程）
 - 危險品分隔規則（IMO/IMDG）

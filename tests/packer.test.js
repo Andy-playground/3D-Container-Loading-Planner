@@ -4,6 +4,8 @@
 import { pack, packAuto } from '../src/packer.js';
 import { getContainer, getAllContainers } from '../src/containers.js';
 import { computeCOG, computeAxleLoads, computeLateralBalance, enrichResult } from '../src/analytics.js';
+import { validatePlan } from '../bench/validate.js';
+import { SCENARIOS, rng as benchRng } from '../bench/scenarios.js';
 
 let passed = 0;
 let failed = 0;
@@ -357,14 +359,21 @@ console.log('T12b: 頂壓上限沿支撐鏈檢查');
     { ...base, id: 'B', name: 'B', height: 51, weightKg: 40, maxLoadOnTopKg: 100 },
     { ...base, id: 'C', name: 'C', height: 50, weightKg: 30, maxLoadOnTopKg: 100 },
   ];
-  const result = pack(cargo, column, { allowMultiContainer: false });
+  // One pass in volume order stacks A ← B ← C, so C must be turned away.
+  const result = pack(cargo, column, { allowMultiContainer: false, search: false });
   const pl = result.containers[0].placements;
   const a = pl.find((p) => p.cargoId === 'A');
   const loadOnA = pl.filter((p) => p.z >= a.z + a.H - 0.01).reduce((s, p) => s + p.weightKg, 0);
   assert(a && a.z === 0, 'T12b: A should sit on the floor');
   assert(loadOnA <= 50, `T12b: load on A is ${loadOnA}kg, limit 50kg`);
   assert(result.unplaced.some((u) => u.cargoId === 'C'), 'T12b: C must be rejected (B+C=70kg > A limit 50kg)');
-  console.log(`  → A 承受 ${loadOnA}kg ≤ 50kg，C 未裝載`);
+  // The search may reorder the column (C ← B ← A carries everything within limits).
+  const searched = pack(cargo, column, { allowMultiContainer: false });
+  const sp = searched.containers[0].placements;
+  const overloaded = sp.filter((p) => sp.filter((q) => q.z >= p.z + p.H - 0.01).reduce((s, q) => s + q.weightKg, 0) > p.maxLoadOnTopKg);
+  assert(overloaded.length === 0, `T12b: search overloaded ${overloaded.map((p) => p.cargoId)}`);
+  assert(sp.length >= pl.length, 'T12b: search must not load less than one pass');
+  console.log(`  → 單次：A 承受 ${loadOnA}kg ≤ 50kg，C 未裝載；搜尋：裝 ${sp.length}/3 箱，無超重`);
 }
 
 // ===== T12c: LIFO boxes keep a clear path to the door =====
@@ -444,6 +453,58 @@ console.log('T14: i18n 鍵一致性');
   assert(missingInEn.length === 0, `T14: keys missing in en: ${missingInEn.join(', ')}`);
   assert(missingInZh.length === 0, `T14: keys missing in zh-Hant: ${missingInZh.join(', ')}`);
   console.log(`  → zh-Hant ${zh.length} 鍵 = en ${en.length} 鍵`);
+}
+
+// ===== T15: a box slid in under an overhang carries what rests on it =====
+console.log('T15: 塞進懸空處的箱子也要檢查承重');
+{
+  const base = { quantity: 1, color: '#888', rotatable: { yaw: false, pitch: false, roll: false },
+    thisSideUp: true, maxStackLayers: 99, supportRatioMin: 0.8 };
+  const room = { id: 'ROOM', mode: 'custom', type: 'ROOM', label: 'room',
+    internal: { length: 200, width: 100, height: 200 }, payloadKg: 10000 };
+  const cargo = [
+    // A goes first; B sits on A overhanging 20 cm (83% support); C fits exactly under the overhang.
+    { ...base, id: 'A', name: 'A', length: 100, width: 100, height: 50, weightKg: 10, maxLoadOnTopKg: 1000, priority: 'urgent' },
+    { ...base, id: 'B', name: 'B', length: 120, width: 100, height: 50, weightKg: 50, maxLoadOnTopKg: 1000 },
+    { ...base, id: 'C', name: 'C', length: 100, width: 100, height: 50, weightKg: 10, maxLoadOnTopKg: 10 },
+  ];
+  const result = pack(cargo, room, { allowMultiContainer: false, search: false });
+  const pl = result.containers[0].placements;
+  const b = pl.find((p) => p.cargoId === 'B');
+  const c = pl.find((p) => p.cargoId === 'C');
+  assert(b && b.z === 50, 'T15: B should rest on A');
+  const underB = c && Math.abs(c.z + c.H - b.z) < 0.01 && c.x < b.x + b.L - 0.01 && b.x < c.x + c.L - 0.01;
+  assert(c && !underB, 'T15: C (limit 10 kg) must not go under B (50 kg)');
+  assert(validatePlan(cargo, room, result).length === 0, `T15: ${validatePlan(cargo, room, result).join('; ')}`);
+  console.log(`  → C 放在 z=${c?.z}（不在 B 下方）`);
+}
+
+// ===== T16: the search is never worse than one pass, and deterministic =====
+console.log('T16: 搜尋不比單次差、結果可重現');
+{
+  let worse = 0, better = 0, bad = 0, unstable = 0;
+  for (const sc of SCENARIOS) {
+    const baseSpec = sc.container ? getContainer(sc.container) : null;
+    const inst = sc.gen(benchRng(sc.id.length * 7919 + 3), baseSpec ?? {});
+    const spec = inst.spec ?? baseSpec;
+    for (const multi of [true, false]) {
+      const one = pack(inst.cargo, spec, { search: false, allowMultiContainer: multi });
+      const opts = { allowMultiContainer: multi, searchWork: 6e6 }; // smaller budget keeps the test quick
+      const s1 = pack(inst.cargo, spec, opts);
+      const s2 = pack(inst.cargo, spec, opts);
+      const loaded = (r) => r.containers.reduce((t, ct) => t + ct.placements.reduce((a, p) => a + p.L * p.W * p.H, 0), 0);
+      const key = (r) => JSON.stringify(r.containers.map((ct) => ct.placements.map((p) => [p.instanceId, p.x, p.y, p.z, p.L, p.W])));
+      if (multi ? s1.containers.length > one.containers.length : loaded(s1) < loaded(one) - 1e-6) worse++;
+      if (multi ? s1.containers.length < one.containers.length : loaded(s1) > loaded(one) + 1e-6) better++;
+      if (key(s1) !== key(s2)) unstable++;
+      bad += validatePlan(inst.cargo, spec, s1).length;
+    }
+  }
+  assert(worse === 0, `T16: search worse than one pass in ${worse} case(s)`);
+  assert(unstable === 0, `T16: same input gave different plans in ${unstable} case(s)`);
+  assert(bad === 0, `T16: ${bad} rule violation(s) in searched plans`);
+  assert(better > 0, 'T16: search improved nothing across all scenarios');
+  console.log(`  → ${SCENARIOS.length * 2} 題：較好 ${better}、較差 ${worse}、違規 ${bad}、不可重現 ${unstable}`);
 }
 
 // ===== Summary =====

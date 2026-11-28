@@ -46,7 +46,8 @@ function start() {
     }
     enrichResult(result, container);
     const t1 = performance.now();
-    console.log(`Pack took ${(t1 - t0).toFixed(1)}ms`);
+    const s = result.search;
+    console.log(`Pack took ${(t1 - t0).toFixed(1)}ms` + (s ? ` (${s.passes} passes, best: ${s.strategy})` : ''));
 
     meta.title = state.planTitle;
     meta.cargoTypes = state.cargoTypes; // snapshot the plan was packed from

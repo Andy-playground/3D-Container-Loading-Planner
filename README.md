@@ -10,6 +10,7 @@
 - ✅ 10 款內建貨櫃（Ocean / Truck / Rail）+ **自訂貨櫃尺寸**（v3.0）
 - ✅ **自動選櫃 AUTO**：演算法評比所有櫃型，自動挑最佳方案（v3.0）
 - ✅ 多貨物類型混裝、Extreme-Point 3D bin-packing 演算法
+- ✅ **策略組合搜尋**：同一份貨試多種排序 × 擺放順序 × 方向，取最好的方案；不論 1 種或上百種 SKU 都維持穩定品質，且保證不劣於單次排法（v3.3）
 - ✅ 多貨櫃自動展開
 - ✅ 約束：重量、堆疊層數、支撐比例、頂壓承重、面朝上
 - ✅ 旋轉軸向（yaw / pitch / roll）+ This-Side-Up
@@ -53,9 +54,16 @@ python3 serve.py 8765
 
 ### 執行演算法測試
 ```bash
-node tests/packer.test.js
+npm test
 ```
-測試涵蓋 packer 裝載、承重鏈、LIFO 通道、未裝載原因、packAuto、groupSameSku，以及 COG / 軸載 / 橫向平衡 / loadSeq / i18n 鍵一致性（共 77 斷言）。
+測試涵蓋 packer 裝載、承重鏈（含塞進懸空處的箱子）、LIFO 通道、未裝載原因、packAuto、groupSameSku、搜尋不劣於單次排法且結果可重現，以及 COG / 軸載 / 橫向平衡 / loadSeq / i18n 鍵一致性（共 86 斷言）。
+
+### 執行品質基準測試
+```bash
+npm run bench                 # 14 個產業情境 × 8 題
+node bench/run.js --seeds 3 --only ecommerce,pallets
+```
+每題比較單次排法與搜尋的櫃數、單櫃裝載率、耗時，對照理論下界，並以獨立驗證器檢查所有裝載規則。結果與方法見 `docs/OPTIMIZATION_STUDY.md`。
 
 ### CSV 匯入格式
 側欄「下載 CSV 範本」可取得範本，欄位：
@@ -73,6 +81,7 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 ├── SDD.md                  # 系統設計文件
 ├── docs/
 │   ├── ALGORITHM_REVIEW.md # 堆疊演算法評估報告（正確性/效能/測試缺口）
+│   ├── OPTIMIZATION_STUDY.md # 演算法最佳化研究與產業情境基準測試結果（v3.3）
 │   └── container-specs.pdf # 海運貨櫃規格表（內建櫃型尺寸的來源）
 ├── package.json
 ├── serve.py                # 開發伺服器（no-cache）
@@ -83,7 +92,7 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 │   ├── app.js              # 模組編排、AUTO 選櫃、播放器
 │   ├── ui.js               # 表單、編輯/複製/隱藏、CSV 匯入、自訂貨櫃
 │   ├── scene.js            # Three.js 場景、步驟播放、截圖
-│   ├── packer.js           # Extreme-Point packer、packAuto、loadSeq
+│   ├── packer.js           # Extreme-Point packer + 策略組合搜尋、packAuto、loadSeq
 │   ├── containers.js       # 內建 + 自訂貨櫃
 │   ├── analytics.js        # 重心 + 軸載 + 橫向平衡
 │   ├── exporters.js        # TXT / CSV / PDF（內嵌 3D 快照）
@@ -93,6 +102,11 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 │   └── demo.js             # 示範資料
 ├── styles/
 │   └── main.css
+├── bench/
+│   ├── run.js              # 品質基準測試（npm run bench）
+│   ├── scenarios.js        # 14 個產業情境產生器
+│   ├── bounds.js           # 櫃數下界（判斷是否已證明最佳）
+│   └── validate.js         # 獨立的裝載規則驗證器
 └── tests/
     └── packer.test.js      # selftest（packer + analytics）
 ```
@@ -108,6 +122,7 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 | 5 | v3.0 | 編輯/複製、自訂貨櫃、AUTO 選櫃、裝載順序播放、CSV 匯入、未裝載原因、橫向平衡、PNG/PDF 快照、離線化 | ✅ |
 | 6 | v3.1 | 演算法評估報告、擬真 3D 貨櫃、白話貨物表單、PDF 報告重構、Apple 風格 UI | ✅ |
 | 7 | v3.2 | 承重鏈檢查、LIFO 通道淨空、空櫃修正、自動重新裝載、匯入驗證強化、CSV 欄位擴充、效能優化 | ✅ |
+| 8 | v3.3 | 策略組合搜尋（櫃數 −13%、單櫃裝載 76% → 88%）、懸空處承重修正、核心加速、產業情境基準測試 | ✅ |
 
 詳見 [SDD §11](./SDD.md#11-開發路線圖)。
 
