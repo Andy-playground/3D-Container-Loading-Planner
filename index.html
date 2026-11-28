@@ -208,6 +208,18 @@
         <span id="seqLabel"></span>
       </div>
       <div id="sceneTooltip"></div>
+      <div id="packOverlay" hidden>
+        <div class="pack-card">
+          <div class="pack-anim" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+          <div class="pack-title" data-i18n="packingTitle">正在計算最佳堆疊…</div>
+          <div class="pack-phase" id="packPhase" role="status" aria-live="polite"></div>
+          <div class="pack-bar" id="packBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-title="packingTitle">
+            <div id="packBarFill"></div>
+          </div>
+          <div class="pack-meta" id="packMeta"></div>
+          <button id="packStopBtn" class="secondary" data-i18n="packingStop">停止並採用目前最佳</button>
+        </div>
+      </div>
       <div id="detailsPanel" style="display:none">
         <div id="detailsHeader">
           <span data-i18n="cargoDetails">貨物明細</span>
@@ -218,6 +230,6 @@
     </div>
   </div>
 
-  <script type="module" src="src/app.js?v=12"></script>
+  <script type="module" src="src/app.js?v=13"></script>
 </body>
 </html>

@@ -507,6 +507,72 @@ console.log('T16: 搜尋不比單次差、結果可重現');
   console.log(`  → ${SCENARIOS.length * 2} 題：較好 ${better}、較差 ${worse}、違規 ${bad}、不可重現 ${unstable}`);
 }
 
+// ===== T17: the search stops as soon as a plan is proven optimal =====
+console.log('T17: 達到下界即提早結束');
+{
+  const cargo = [{
+    id: 'A', name: 'A', length: 60, width: 40, height: 40, weightKg: 12, quantity: 300, color: '#888',
+    rotatable: { yaw: true, pitch: false, roll: false }, thisSideUp: true,
+    maxStackLayers: 99, maxLoadOnTopKg: 1000, supportRatioMin: 0.8,
+  }];
+  const result = pack(cargo, getContainer('OCEAN_40HQ'));
+  const s = result.search;
+  assert(result.containers.length === 1 && result.unplaced.length === 0, 'T17: 300 cartons fit one 40HQ');
+  assert(s.provenOptimal === true && s.stoppedBy === 'optimal', `T17: expected proven optimal, got ${s.stoppedBy}`);
+  assert(s.passes === 1, `T17: should stop after the first pass, ran ${s.passes}`);
+  console.log(`  → ${s.passes} 次排法即證明最佳（下界 ${s.lowerBound} 櫃）`);
+}
+
+// ===== T18: phase 2 (refine) never loses to phase 1 and does find better plans =====
+console.log('T18: 第 2 階段精煉不劣於第 1 階段');
+{
+  let worse = 0, better = 0;
+  const sc = SCENARIOS.find((x) => x.id === 'heterogeneous');
+  for (let seed = 0; seed < 3; seed++) {
+    const inst = sc.gen(benchRng(9000 + seed), {});
+    const opts = { allowMultiContainer: false, searchWork: 20e6 };
+    const loaded = (r) => r.containers[0].placements.reduce((a, p) => a + p.L * p.W * p.H, 0);
+    const one = loaded(pack(inst.cargo, inst.spec, { ...opts, refine: false }));
+    const two = loaded(pack(inst.cargo, inst.spec, opts));
+    if (two < one - 1e-6) worse++;
+    if (two > one + 1e-6) better++;
+  }
+  assert(worse === 0, `T18: refine lost to phase 1 in ${worse} case(s)`);
+  assert(better > 0, 'T18: refine never improved on phase 1');
+  console.log(`  → 3 題：精煉後較好 ${better}、較差 ${worse}`);
+}
+
+// ===== T19: job driver — progress, stop button, time limit =====
+console.log('T19: 計算工作（進度回報、停止、時間上限）');
+{
+  const { runJob } = await import('../src/packJob.js');
+  const sc = SCENARIOS.find((x) => x.id === 'wholesale');
+  const spec = getContainer(sc.container);
+  const inst = sc.gen(benchRng(4242), spec);
+  const payload = { mode: 'single', cargoTypes: inst.cargo, containerSpec: spec, options: {} };
+  const legacy = pack(inst.cargo, spec, { search: false });
+
+  let reports = 0;
+  let stopAfter = 3;
+  const stopped = await runJob(payload, {
+    sliceMs: 1,
+    onProgress: () => { reports++; },
+    isStopped: () => reports >= stopAfter,
+  });
+  assert(stopped.endedBy === 'stopped', `T19: expected stopped, got ${stopped.endedBy}`);
+  assert(reports >= 3, 'T19: progress should be reported while running');
+  assert(stopped.result.containers.length <= legacy.containers.length, 'T19: stopped plan worse than one pass');
+  assert(validatePlan(inst.cargo, spec, stopped.result).length === 0, 'T19: stopped plan breaks a rule');
+
+  const timed = await runJob(payload, { timeLimitMs: 300 });
+  assert(timed.endedBy === 'timeLimit', `T19: expected timeLimit, got ${timed.endedBy}`);
+  assert(timed.elapsedMs < 1500, `T19: time limit overshot (${timed.elapsedMs.toFixed(0)} ms)`);
+
+  const auto = await runJob({ mode: 'auto', cargoTypes: inst.cargo, containerSpecs: getAllContainers(), options: { searchWork: 6e6 } }, {});
+  assert(auto.result && auto.containerSpec, 'T19: auto mode should return a plan and a container');
+  console.log(`  → 回報 ${reports} 次後停止；300ms 上限實際 ${timed.elapsedMs.toFixed(0)}ms；自動選櫃 ${auto.containerSpec.type}`);
+}
+
 // ===== Summary =====
 console.log('\n========================');
 console.log(`通過: ${passed}, 失敗: ${failed}`);

@@ -11,6 +11,8 @@
 - ✅ **自動選櫃 AUTO**：演算法評比所有櫃型，自動挑最佳方案（v3.0）
 - ✅ 多貨物類型混裝、Extreme-Point 3D bin-packing 演算法
 - ✅ **策略組合搜尋**：同一份貨試多種排序 × 擺放順序 × 方向，取最好的方案；不論 1 種或上百種 SKU 都維持穩定品質，且保證不劣於單次排法（v3.3）
+- ✅ **兩階段搜尋**：先探索多種排法組合，再從最佳方案重新排列、精煉；達到理論下界即提早結束並標示「已證明為最少櫃數」（v3.4）
+- ✅ **背景計算 + loading 畫面**：計算在 Web Worker 中進行，顯示進度與目前最佳，完成後才呈現結果；可隨時「停止並採用目前最佳」（v3.4）
 - ✅ 多貨櫃自動展開
 - ✅ 約束：重量、堆疊層數、支撐比例、頂壓承重、面朝上
 - ✅ 旋轉軸向（yaw / pitch / roll）+ This-Side-Up
@@ -56,12 +58,13 @@ python3 serve.py 8765
 ```bash
 npm test
 ```
-測試涵蓋 packer 裝載、承重鏈（含塞進懸空處的箱子）、LIFO 通道、未裝載原因、packAuto、groupSameSku、搜尋不劣於單次排法且結果可重現，以及 COG / 軸載 / 橫向平衡 / loadSeq / i18n 鍵一致性（共 86 斷言）。
+測試涵蓋 packer 裝載、承重鏈（含塞進懸空處的箱子）、LIFO 通道、未裝載原因、packAuto、groupSameSku、搜尋不劣於單次排法且結果可重現、達到下界提早結束、精煉不劣於探索、計算工作的進度／停止／時間上限，以及 COG / 軸載 / 橫向平衡 / loadSeq / i18n 鍵一致性（共 98 斷言）。
 
 ### 執行品質基準測試
 ```bash
-npm run bench                 # 14 個產業情境 × 8 題
+npm run bench                 # 14 個產業情境 × 8 題（約 10–15 分鐘）
 node bench/run.js --seeds 3 --only ecommerce,pallets
+node bench/run.js --no-refine --work 36e6   # 只跑第 1 階段、較小預算
 ```
 每題比較單次排法與搜尋的櫃數、單櫃裝載率、耗時，對照理論下界，並以獨立驗證器檢查所有裝載規則。結果與方法見 `docs/OPTIMIZATION_STUDY.md`。
 
@@ -92,7 +95,12 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 │   ├── app.js              # 模組編排、AUTO 選櫃、播放器
 │   ├── ui.js               # 表單、編輯/複製/隱藏、CSV 匯入、自訂貨櫃
 │   ├── scene.js            # Three.js 場景、步驟播放、截圖
-│   ├── packer.js           # Extreme-Point packer + 策略組合搜尋、packAuto、loadSeq
+│   ├── packer.js           # Extreme-Point packer + 兩階段搜尋、packAuto、loadSeq
+│   ├── bounds.js           # 櫃數下界（提早結束、判斷是否已證明最佳）
+│   ├── packJob.js          # 分段執行計算、回報進度、停止／時間上限
+│   ├── pack.worker.js      # Web Worker：在背景執行 packJob
+│   ├── packClient.js       # 主執行緒端：派工給 worker、只保留最新一次計算
+│   ├── packOverlay.js      # 計算中的 loading 畫面
 │   ├── containers.js       # 內建 + 自訂貨櫃
 │   ├── analytics.js        # 重心 + 軸載 + 橫向平衡
 │   ├── exporters.js        # TXT / CSV / PDF（內嵌 3D 快照）
@@ -105,7 +113,6 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 ├── bench/
 │   ├── run.js              # 品質基準測試（npm run bench）
 │   ├── scenarios.js        # 14 個產業情境產生器
-│   ├── bounds.js           # 櫃數下界（判斷是否已證明最佳）
 │   └── validate.js         # 獨立的裝載規則驗證器
 └── tests/
     └── packer.test.js      # selftest（packer + analytics）
@@ -123,6 +130,7 @@ allow_yaw, allow_pitch, allow_roll, support_ratio_pct, group_same_sku
 | 6 | v3.1 | 演算法評估報告、擬真 3D 貨櫃、白話貨物表單、PDF 報告重構、Apple 風格 UI | ✅ |
 | 7 | v3.2 | 承重鏈檢查、LIFO 通道淨空、空櫃修正、自動重新裝載、匯入驗證強化、CSV 欄位擴充、效能優化 | ✅ |
 | 8 | v3.3 | 策略組合搜尋（櫃數 −13%、單櫃裝載 76% → 88%）、懸空處承重修正、核心加速、產業情境基準測試 | ✅ |
+| 9 | v3.4 | 兩階段搜尋（探索 → 精煉）、達下界提早結束、Web Worker 背景計算 + loading 畫面、停止並採用目前最佳 | ✅ |
 
 詳見 [SDD §11](./SDD.md#11-開發路線圖)。
 

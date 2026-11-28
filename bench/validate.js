@@ -2,7 +2,7 @@
 // Written separately from the packer on purpose, so a packer bug cannot hide
 // behind shared code. Returns a list of human-readable violations.
 
-import { orientations } from './bounds.js';
+import { orientations } from '../src/bounds.js';
 
 const EPS = 0.001;
 

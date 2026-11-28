@@ -1,13 +1,22 @@
-// 3D Bin Packing — Extreme-Point heuristic + strategy-portfolio search
+// 3D Bin Packing — Extreme-Point heuristic + two-phase search
 // Per SDD §8.
 //
 // One packing *pass* is a greedy construction: sort the boxes once, then put
 // each box on the first extreme point (EP) where it fits. A single pass has no
-// look-ahead, so how good it is swings with the cargo mix (one SKU vs. a
-// hundred, flat cartons vs. tall ones). `pack` therefore runs a portfolio of
-// passes that differ in box order, EP priority and orientation preference,
-// and keeps the best plan. The v3.2 pass (LEGACY_STRATEGY) always runs first
-// and wins every tie, so the search never returns a worse plan than it.
+// look-ahead, so how good it is swings with the cargo mix. `pack` therefore
+// searches in two phases:
+//   1. Explore — run a portfolio of passes (box order × EP priority ×
+//      orientation preference, plus fill-each-container-best) and keep the
+//      best few distinct plans.
+//   2. Refine — rework those plans: move the boxes that ended up left out or
+//      in the last container earlier, swap or split SKU groups in the
+//      sequence, switch EP priority, and repack the last containers together.
+// The search stops early once a plan meets the lower bound (proven optimal)
+// or refining stops paying off. The v3.2 pass (LEGACY_STRATEGY) always runs
+// first and only a strictly better plan replaces it, so the result is never
+// worse than that single pass.
+
+import { lowerBound, orientations } from './bounds.js';
 
 const EPSILON = 0.001;
 const PRIORITY_RANK = { urgent: 0, normal: 1, lifo: 2 };
@@ -39,11 +48,15 @@ export const LEGACY_STRATEGY = Object.freeze({ sort: 'volume', ep: 'floor', orie
 
 /**
  * Search budget in work units (see `work`). Calibrated with bench/ to about
- * one second in the slowest scenarios on a mid-range laptop (≈ 30k units/ms);
- * typical plans finish in well under half that, small ones run the whole
- * portfolio.
+ * ten seconds in the slowest scenarios on a mid-range laptop (≈ 30k
+ * units/ms). Most plans stop long before: at a proven optimum, or when
+ * refining stops finding anything better.
  */
-const SEARCH_WORK = 36e6;
+export const SEARCH_WORK = 300e6;
+const EXPLORE_SHARE = 0.35; // phase 1 may use at most this share of the budget
+const ELITES = 4;           // phase 2 reworks the best few distinct plans
+const STALL_LIMIT = 150;    // phase 2 gives up after this many tries without a new best
+const PER_CONTAINER_STRATEGIES = 8;
 
 /**
  * Pack cargo into containers.
@@ -53,53 +66,88 @@ const SEARCH_WORK = 36e6;
  *   allowMultiContainer: boolean, maxContainers: number,
  *   search: boolean     — false = one legacy pass (fastest)
  *   searchWork: number  — search budget in work units (default SEARCH_WORK)
- *   maxPasses: number   — cap on whole-plan passes
+ *   maxPasses: number   — cap on phase-1 portfolio passes
+ *   refine: boolean     — false = phase 1 only
+ *   shouldStop: () => boolean — polled between passes; true ends the search with the best plan so far
  * }
  * @returns {Object} { containers: [{containerId, placements, stats}], unplaced: [...], search: {...} }
  */
 export function pack(cargoTypes, containerSpec, options = {}) {
-  const opts = {
-    allowMultiContainer: true,
-    maxContainers: 20,
-    search: true,
-    ...options,
-  };
+  return drain(packSteps(cargoTypes, containerSpec, options));
+}
+
+/** `pack` as a generator: yields a progress report after every pass, returns the result. */
+export function* packSteps(cargoTypes, containerSpec, options = {}) {
+  const opts = withDefaults(options);
   const boxes = expandBoxes(cargoTypes);
-  const plan = opts.search
-    ? searchPlan(boxes, containerSpec, opts)
-    : buildPlan(boxes, containerSpec, LEGACY_STRATEGY, opts);
-  return finalize(plan, containerSpec);
+  if (!opts.search) return finalize(buildPlan(boxes, containerSpec, LEGACY_STRATEGY, opts), containerSpec);
+  const start = work;
+  const search = new Search(cargoTypes, boxes, containerSpec, opts, start, opts.searchWork);
+  yield* search.explore(start + opts.searchWork * EXPLORE_SHARE);
+  if (opts.refine) yield* search.refine(start + opts.searchWork);
+  return finalize(search.finish(), containerSpec);
 }
 
 /**
  * Try every candidate container spec and return the best plan.
  * Score: fewest unplaced boxes → fewest containers → highest avg volume utilization.
- * Every spec gets a quick legacy pass; only the most promising few get the
- * full search, which keeps auto mode about as fast as packing one spec.
+ * Every spec gets a quick legacy pass; the three most promising are explored
+ * (sharing the phase-1 budget) and only the best of those is refined.
  * @returns {Object} { result, containerSpec }
  */
 export function packAuto(cargoTypes, containerSpecs, options = {}) {
-  const quick = containerSpecs.map((spec) => score(pack(cargoTypes, spec, { ...options, search: false }), spec));
-  if (!quick.length) return null;
-  quick.sort(compareScores);
-  let finalists = quick;
-  if (options.search !== false) {
-    // The finalists share one search budget.
-    const top = quick.slice(0, 3);
-    const searchWork = (options.searchWork ?? SEARCH_WORK) / top.length;
-    finalists = top.map((q) => score(pack(cargoTypes, q.containerSpec, { ...options, searchWork }), q.containerSpec));
-    finalists.sort(compareScores);
-  }
-  return { result: finalists[0].result, containerSpec: finalists[0].containerSpec };
+  return drain(packAutoSteps(cargoTypes, containerSpecs, options));
 }
 
-function score(result, containerSpec) {
-  const unplacedCount = result.unplaced.reduce((s, u) => s + u.count, 0);
-  const containerCount = result.containers.length;
-  const avgUtil = containerCount
-    ? result.containers.reduce((s, ct) => s + ct.stats.volumeUtilization, 0) / containerCount
-    : 0;
-  return { result, containerSpec, unplacedCount, containerCount, avgUtil };
+/** `packAuto` as a generator (see packSteps). */
+export function* packAutoSteps(cargoTypes, containerSpecs, options = {}) {
+  const opts = withDefaults(options);
+  const boxes = expandBoxes(cargoTypes);
+  const quick = containerSpecs.map((spec) =>
+    ({ spec, ...planScore(buildPlan(boxes, spec, LEGACY_STRATEGY, opts), spec) }));
+  if (!quick.length) return null;
+  quick.sort(compareScores);
+  if (!opts.search) {
+    return { result: finalize(quick[0].plan, quick[0].spec), containerSpec: quick[0].spec };
+  }
+  const start = work;
+  const top = quick.slice(0, 3);
+  const searches = [];
+  for (const q of top) {
+    const s = new Search(cargoTypes, boxes, q.spec, opts, start, opts.searchWork);
+    yield* s.explore(work + (opts.searchWork * EXPLORE_SHARE) / top.length);
+    searches.push({ s, spec: q.spec, ...planScore(s.best.plan, q.spec) });
+    if (opts.shouldStop?.()) break;
+  }
+  searches.sort(compareScores); // stable: earlier (better quick score) spec wins ties
+  const winner = searches[0];
+  if (opts.refine) yield* winner.s.refine(start + opts.searchWork);
+  return { result: finalize(winner.s.finish(), winner.spec), containerSpec: winner.spec };
+}
+
+function withDefaults(options) {
+  return {
+    allowMultiContainer: true,
+    maxContainers: 20,
+    search: true,
+    refine: true,
+    searchWork: SEARCH_WORK,
+    ...options,
+  };
+}
+
+function drain(gen) {
+  for (;;) {
+    const step = gen.next();
+    if (step.done) return step.value;
+  }
+}
+
+function planScore(plan, spec) {
+  const n = plan.containers.length;
+  const loaded = plan.containers.reduce((t, ps) => t + ps.reduce((a, p) => a + p.L * p.W * p.H, 0), 0);
+  const cv = spec.internal.length * spec.internal.width * spec.internal.height;
+  return { plan, unplacedCount: plan.remaining.length, containerCount: n, avgUtil: n ? loaded / (n * cv) : 0 };
 }
 
 // Stable sort with this comparator keeps the earlier spec on a full tie.
@@ -111,77 +159,357 @@ function compareScores(a, b) {
 
 // ===== Search =====
 
-/** The passes the search may run, most useful first; LEGACY_STRATEGY leads. */
+/** Phase-1 passes, most useful first; LEGACY_STRATEGY leads. */
 export function portfolio() {
   const list = [LEGACY_STRATEGY];
-  const add = (s) => {
-    if (!list.some((t) => t.sort === s.sort && t.ep === s.ep && t.orient === s.orient && t.seed === s.seed)) list.push(s);
-  };
   for (const ep of ['wall', 'floor', 'column']) {
     for (const orient of ['given', 'rotated']) {
-      for (const sort of ['volume', 'height', 'area', 'longest']) add({ sort, ep, orient });
+      for (const sort of ['volume', 'height', 'area', 'longest']) {
+        if (!(sort === 'volume' && ep === 'floor' && orient === 'given')) list.push({ sort, ep, orient });
+      }
     }
   }
-  // Randomised volume orders (fixed seeds → same input, same plan). Cheap
-  // plans have budget left after the fixed passes; these spend it.
-  for (let seed = 1; seed <= 60; seed++) {
-    add({ sort: 'volume', ep: ['wall', 'floor', 'column'][seed % 3], orient: (seed >> 1) % 2 ? 'rotated' : 'given', noise: 0.5, seed });
+  // A few randomised volume orders (fixed seeds → same input, same plan).
+  for (let seed = 1; seed <= 6; seed++) {
+    list.push({ sort: 'volume', ep: ['wall', 'floor', 'column'][seed % 3], orient: (seed >> 1) % 2 ? 'rotated' : 'given', noise: 0.5, seed });
   }
   return list;
 }
 
-function searchPlan(boxes, spec, opts) {
-  const budget = opts.searchWork ?? SEARCH_WORK;
-  const maxPasses = opts.maxPasses ?? Infinity;
-  const canRotate = boxes.some((b) => getValidOrientations(b).length > 1);
-  const start = work;
+/** Cost of a plan, compared lexicographically; lower is better. */
+function planCost(plan) {
+  let unplacedVol = 0;
+  for (const b of plan.remaining) unplacedVol += vol(b);
+  const last = plan.containers.at(-1) ?? [];
+  let lastVol = 0;
+  for (const p of last) lastVol += p.L * p.W * p.H;
+  return { unplacedVol, unplaced: plan.remaining.length, containers: plan.containers.length, lastVol };
+}
 
-  // The legacy pass goes first; its cost is the yardstick for the rest.
-  let best = buildPlan(boxes, spec, LEGACY_STRATEGY, opts);
-  let bestName = strategyName(LEGACY_STRATEGY);
-  const passCost = Math.max(1, work - start);
-  // With several containers, half the budget goes to fill-each-container-best.
-  const perContainer = opts.allowMultiContainer && best.containers.length > 1;
-  const wholeLimit = start + budget * (perContainer ? 0.5 : 1);
+/**
+ * Less unplaced volume → fewer unplaced boxes → fewer containers → emptier
+ * last container (more consolidated, closer to saving it). Negative = a is better.
+ */
+function compareCost(a, b) {
+  if (Math.abs(a.unplacedVol - b.unplacedVol) > 1e-6) return a.unplacedVol - b.unplacedVol;
+  if (a.unplaced !== b.unplaced) return a.unplaced - b.unplaced;
+  if (a.containers !== b.containers) return a.containers - b.containers;
+  if (Math.abs(a.lastVol - b.lastVol) > 1e-6) return a.lastVol - b.lastVol;
+  return 0;
+}
 
-  // Skip passes that would repeat one already run: same box sequence (boxes
-  // of one SKU are interchangeable), same EP priority, same orientation order.
-  const seen = new Set();
-  const used = [];
-  for (const s of portfolio()) {
-    if (used.length >= maxPasses) break;
-    const strategy = { ...s, orient: canRotate ? s.orient : 'given' };
-    const key = `${strategy.ep}|${strategy.orient}|${sequenceKey(orderBoxes(boxes, strategy))}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (used.length === 0) { used.push(strategy); continue; } // the legacy pass, already run
-    if (work + passCost > wholeLimit) break;
-    used.push(strategy);
-    const plan = buildPlan(boxes, spec, strategy, opts);
-    if (betterPlan(plan, best)) { best = plan; bestName = strategyName(strategy); }
+class Search {
+  constructor(cargoTypes, boxes, spec, opts, start, budget) {
+    this.boxes = boxes;
+    this.spec = spec;
+    this.opts = opts;
+    this.start = start;
+    this.budget = budget;
+    this.multi = opts.allowMultiContainer;
+    this.canRotate = boxes.some((b) => getValidOrientations(b).length > 1);
+    this.byId = new Map(boxes.map((b) => [b.instanceId, b]));
+    // Cargo that can never be placed (no orientation fits an empty container, or heavier than the payload).
+    const { internal } = spec;
+    this.unplaceable = new Set(cargoTypes
+      .filter((c) => (c.weightKg ?? 0) > spec.payloadKg + EPSILON || !orientations(c).some((o) =>
+        o[0] <= internal.length + EPSILON && o[1] <= internal.width + EPSILON && o[2] <= internal.height + EPSILON))
+      .map((c) => c.id));
+    this.lb = this.multi ? lowerBound(cargoTypes, spec).lb : null;
+    this.best = null;     // { plan, cost, name }
+    this.elites = [];     // best distinct order-based plans, best first
+    this.tried = new Set();
+    this.passCost = 1;
+    this.passes = 0;
+    this.refinePasses = 0;
+    this.optimal = false;
+    this.stoppedBy = 'budget';
   }
 
-  // Fill-each-container-best: per container, keep whichever pass loads the
-  // most volume, then carry on with what is left. Often saves the last
-  // container when no single whole-plan order can. One round over all
-  // containers costs about one whole-plan pass per strategy.
-  let perContainerPasses = 0;
-  if (perContainer) {
-    perContainerPasses = Math.min(used.length, Math.floor((start + budget - work) / passCost));
-    if (perContainerPasses >= 2) {
-      const plan = buildPlanPerContainer(boxes, spec, used.slice(0, perContainerPasses), opts);
-      if (betterPlan(plan, best)) { best = plan; bestName = 'per-container'; }
-    } else {
-      perContainerPasses = 0;
+  stopRequested() {
+    if (this.opts.shouldStop?.()) { this.stoppedBy = 'user'; return true; }
+    return false;
+  }
+
+  progress(phase) {
+    const cost = this.best.cost;
+    return {
+      phase,
+      used: Math.min(1, (work - this.start) / this.budget),
+      passes: this.passes,
+      best: { containers: cost.containers, unplaced: cost.unplaced, unplacedVol: cost.unplacedVol, name: this.best.name },
+      lowerBound: this.lb,
+      optimal: this.optimal,
+    };
+  }
+
+  /** Every box that can be placed is placed, in as few containers as the lower bound allows. */
+  isOptimal(plan) {
+    if (plan.remaining.some((b) => !this.unplaceable.has(b.cargoId))) return false;
+    return !this.multi || plan.containers.length <= this.lb;
+  }
+
+  /** Record an evaluated plan; returns true if it is a new overall best. */
+  consider(plan, name, candidate = null) {
+    const cost = planCost(plan);
+    if (candidate) {
+      const entry = { ...candidate, plan, cost };
+      if (this.elites.length < ELITES || compareCost(cost, this.elites.at(-1).cost) < 0) {
+        this.elites.push(entry);
+        this.elites.sort((a, b) => compareCost(a.cost, b.cost)); // stable
+        if (this.elites.length > ELITES) this.elites.pop();
+      }
+    }
+    if (!this.best || compareCost(cost, this.best.cost) < 0) {
+      this.best = { plan, cost, name };
+      if (this.isOptimal(plan)) { this.optimal = true; this.stoppedBy = 'optimal'; }
+      return true;
+    }
+    return false;
+  }
+
+  key(order, strategy) {
+    return `${strategy.ep}|${strategy.orient}|${sequenceKey(order)}`;
+  }
+
+  run(order, strategy) {
+    this.passes++;
+    return runOrder(order, this.spec, strategy, this.opts);
+  }
+
+  /** Phase 1: the portfolio, then fill-each-container-best. */
+  *explore(limit) {
+    // The legacy pass goes first; its cost is the yardstick for the rest.
+    const before = work;
+    const legacyOrder = orderBoxes(this.boxes, LEGACY_STRATEGY);
+    this.tried.add(this.key(legacyOrder, LEGACY_STRATEGY));
+    this.consider(this.run(legacyOrder, LEGACY_STRATEGY), strategyName(LEGACY_STRATEGY),
+      { order: legacyOrder, strategy: LEGACY_STRATEGY });
+    this.passCost = Math.max(1, work - before);
+    yield this.progress('explore');
+
+    let n = 1;
+    const maxPasses = this.opts.maxPasses ?? Infinity;
+    for (const s of portfolio().slice(1)) {
+      if (this.optimal || n >= maxPasses || this.stopRequested()) return;
+      if (work + this.passCost > limit) break;
+      const strategy = { ...s, orient: this.canRotate ? s.orient : 'given' };
+      const order = orderBoxes(this.boxes, strategy);
+      const key = this.key(order, strategy);
+      if (this.tried.has(key)) continue; // same box sequence: boxes of one SKU are interchangeable
+      this.tried.add(key);
+      n++;
+      this.consider(this.run(order, strategy), strategyName(strategy), { order, strategy });
+      yield this.progress('explore');
+    }
+
+    // Fill-each-container-best with the strategies that did best so far.
+    // About one pass per strategy; it may run past the phase-1 share, not past the budget.
+    if (!this.optimal && this.multi && this.best.cost.containers > 1 && !this.stopRequested()) {
+      const strategies = new Map();
+      for (const e of this.elites) strategies.set(strategyName(e.strategy), e.strategy);
+      for (const s of portfolio()) {
+        if (strategies.size >= PER_CONTAINER_STRATEGIES) break;
+        strategies.set(strategyName(s), s);
+      }
+      const plan = yield* this.perContainer(this.boxes, [...strategies.values()], this.start + this.budget);
+      if (plan) this.consider(plan, 'per-container');
     }
   }
-  best.search = { passes: used.length, perContainerPasses, strategy: bestName, work: work - start };
-  return best;
+
+  /** Per container, keep the strategy that loads the most volume, then continue. */
+  *perContainer(boxes, strategies, limit) {
+    const reasons = new Map();
+    const containers = [];
+    let remaining = boxes;
+    let count = 0;
+    while (remaining.length > 0 && count < this.opts.maxContainers) {
+      count++;
+      let best = null;
+      for (const s of strategies) {
+        if (this.stopRequested() || work > limit) return null;
+        const why = new Map();
+        const strategy = { ...s, orient: this.canRotate ? s.orient : 'given' };
+        const result = packOneContainer(orderBoxes(remaining, strategy), this.spec, count, strategy, why);
+        const loaded = result.placements.reduce((t, p) => t + p.L * p.W * p.H, 0);
+        if (!best || loaded > best.loaded + 1e-6) best = { result, loaded, why };
+        yield this.progress('explore');
+      }
+      for (const [box, why] of best.why) reasons.set(box, why);
+      remaining = best.result.unplaced;
+      if (best.result.placements.length === 0) break;
+      containers.push(best.result.placements);
+      if (!this.multi) break;
+    }
+    this.passes++;
+    return { containers, remaining, reasons };
+  }
+
+  /** Phase 2: rework the elite plans until the budget runs out, nothing improves, or the plan is optimal. */
+  *refine(limit) {
+    const r = rng(0x5eed);
+    let stall = 0;
+    let turn = 0;
+    if (this.multi) yield* this.repackTail(limit);
+    while (!this.optimal && stall < STALL_LIMIT && this.elites.length) {
+      if (this.stopRequested()) return;
+      if (work + this.passCost > limit) return;
+      const base = this.elites[turn++ % this.elites.length];
+      const candidate = mutate(base, r, this);
+      const key = candidate && this.key(candidate.order, candidate.strategy);
+      if (!candidate || this.tried.has(key)) { stall++; continue; }
+      this.tried.add(key);
+      this.refinePasses++;
+      const plan = this.run(candidate.order, candidate.strategy);
+      if (this.consider(plan, `refined(${candidate.move})`, candidate)) {
+        stall = 0;
+        if (this.multi) yield* this.repackTail(limit);
+      } else {
+        stall++;
+      }
+      yield this.progress('refine');
+    }
+    if (stall >= STALL_LIMIT) this.stoppedBy = 'stall';
+  }
+
+  /**
+   * Repack the boxes of the last k containers (k = 2, 3) together: if they
+   * fit in k − 1, the plan saves a container.
+   */
+  *repackTail(limit) {
+    const best = this.best.plan;
+    const n = best.containers.length;
+    if (n < 2 || this.optimal) return;
+    for (const k of [2, 3]) {
+      if (k > n) return;
+      const keep = best.containers.slice(0, n - k);
+      const tail = best.containers.slice(n - k).flat().map((p) => this.byId.get(p.instanceId));
+      tail.push(...best.remaining.filter((b) => !this.unplaceable.has(b.cargoId)));
+      for (const s of portfolio().slice(0, 25)) {
+        if (this.stopRequested() || work > limit) return;
+        const strategy = { ...s, orient: this.canRotate ? s.orient : 'given' };
+        const sub = runOrder(orderBoxes(tail, strategy), this.spec, strategy, this.opts);
+        this.passes++;
+        yield this.progress('refine');
+        if (sub.containers.length >= k) continue;
+        const merged = {
+          containers: [...keep, ...sub.containers],
+          remaining: [...best.remaining.filter((b) => this.unplaceable.has(b.cargoId)), ...sub.remaining],
+          reasons: new Map([...best.reasons, ...sub.reasons]),
+        };
+        if (this.consider(merged, `tail-repack(${k})`)) return;
+      }
+    }
+  }
+
+  finish() {
+    const plan = this.best.plan;
+    plan.search = {
+      passes: this.passes,
+      refinePasses: this.refinePasses,
+      strategy: this.best.name,
+      lowerBound: this.lb,
+      provenOptimal: this.optimal,
+      stoppedBy: this.optimal ? 'optimal' : this.stoppedBy,
+      work: work - this.start,
+    };
+    return plan;
+  }
+}
+
+/**
+ * One move in the neighbourhood of an elite plan's box sequence. Boxes of one
+ * SKU are interchangeable, so moves work on runs of the same SKU and never
+ * cross priority groups (urgent → normal → lifo stays intact).
+ */
+function mutate(base, r, search) {
+  const order = base.order;
+  const n = order.length;
+  if (n < 2 && !search.canRotate) return null;
+  const pick = r();
+  const group = (i) => PRIORITY_RANK[order[i].priority] ?? 1;
+  const groupRange = (g) => {
+    let lo = order.findIndex((b) => (PRIORITY_RANK[b.priority] ?? 1) === g);
+    let hi = lo;
+    while (hi < n && (PRIORITY_RANK[order[hi].priority] ?? 1) === g) hi++;
+    return [lo, hi];
+  };
+  const runs = [];
+  for (let i = 0; i < n; ) {
+    let j = i + 1;
+    while (j < n && order[j].cargoId === order[i].cargoId) j++;
+    runs.push([i, j]);
+    i = j;
+  }
+
+  if (pick < 0.35) {
+    // Promote trouble: boxes left out, or sent to the last container, go earlier.
+    const plan = base.plan;
+    const trouble = new Map(); // cargoId → count
+    const add = (id) => trouble.set(id, (trouble.get(id) ?? 0) + 1);
+    for (const b of plan.remaining) if (!search.unplaceable.has(b.cargoId)) add(b.cargoId);
+    if (search.multi && plan.containers.length > 1) for (const p of plan.containers.at(-1)) add(p.cargoId);
+    if (!trouble.size) return null;
+    const ids = [...trouble.keys()];
+    const id = ids[Math.floor(r() * ids.length)];
+    const k = trouble.get(id);
+    // take the last k boxes of that SKU and insert them earlier in their group
+    const idx = [];
+    for (let i = n - 1; i >= 0 && idx.length < k; i--) if (order[i].cargoId === id) idx.push(i);
+    idx.reverse();
+    const taken = new Set(idx);
+    const moving = idx.map((i) => order[i]);
+    const rest = order.filter((_, i) => !taken.has(i));
+    const g = PRIORITY_RANK[moving[0].priority] ?? 1;
+    let lo = rest.findIndex((b) => (PRIORITY_RANK[b.priority] ?? 1) === g);
+    if (lo < 0) lo = rest.findIndex((b) => (PRIORITY_RANK[b.priority] ?? 1) > g);
+    if (lo < 0) lo = rest.length;
+    const first = rest.findIndex((b) => b.cargoId === id);
+    const hiPos = first >= 0 ? first : idx[0];
+    const pos = r() < 0.5 ? lo : lo + Math.floor(r() * Math.max(1, Math.min(hiPos, rest.length) - lo + 1));
+    rest.splice(pos, 0, ...moving);
+    return { order: rest, strategy: base.strategy, move: 'promote' };
+  }
+
+  if (pick < 0.6 && runs.length > 1) {
+    // Swap two SKU runs in the same priority group.
+    const a = runs[Math.floor(r() * runs.length)];
+    const [lo, hi] = groupRange(group(a[0]));
+    const inGroup = runs.filter((x) => x[0] >= lo && x[1] <= hi && x !== a);
+    if (!inGroup.length) return null;
+    const b = inGroup[Math.floor(r() * inGroup.length)];
+    const [p, q] = a[0] < b[0] ? [a, b] : [b, a];
+    const next = [...order.slice(0, p[0]), ...order.slice(q[0], q[1]), ...order.slice(p[1], q[0]), ...order.slice(p[0], p[1]), ...order.slice(q[1])];
+    return { order: next, strategy: base.strategy, move: 'swap' };
+  }
+
+  if (pick < 0.85 && n > 1) {
+    // Split a run and move part of it elsewhere in its group.
+    const a = runs[Math.floor(r() * runs.length)];
+    const len = a[1] - a[0];
+    const take = 1 + Math.floor(r() * len);
+    const from = a[1] - take;
+    const chunk = order.slice(from, a[1]);
+    const rest = [...order.slice(0, from), ...order.slice(a[1])];
+    const [lo, hi] = groupRange(group(a[0]));
+    const span = hi - lo - take;
+    if (span <= 0) return null;
+    const pos = lo + Math.floor(r() * (span + 1));
+    if (pos === from) return null;
+    rest.splice(pos, 0, ...chunk);
+    return { order: rest, strategy: base.strategy, move: 'move' };
+  }
+
+  // Same sequence, different EP priority or orientation preference.
+  const eps = Object.keys(EP_ORDERS).filter((e) => e !== base.strategy.ep);
+  const strategy = r() < 0.5 || !search.canRotate
+    ? { ...base.strategy, ep: eps[Math.floor(r() * eps.length)] }
+    : { ...base.strategy, orient: base.strategy.orient === 'given' ? 'rotated' : 'given' };
+  return { order, strategy, move: 'flip' };
 }
 
 /** One pass with one portfolio strategy (benchmarks and tuning). */
 export function packWithStrategy(cargoTypes, containerSpec, strategy, options = {}) {
-  const opts = { allowMultiContainer: true, maxContainers: 20, ...options };
+  const opts = withDefaults(options);
   return finalize(buildPlan(expandBoxes(cargoTypes), containerSpec, strategy, opts), containerSpec);
 }
 
@@ -200,15 +528,6 @@ function sequenceKey(boxes) {
     run = 1;
   }
   return prev === null ? key : key + `${prev}*${run}`;
-}
-
-/** Less unplaced volume → fewer unplaced boxes → fewer containers. Ties keep `b`. */
-function betterPlan(a, b) {
-  const ua = a.remaining.reduce((s, x) => s + vol(x), 0);
-  const ub = b.remaining.reduce((s, x) => s + vol(x), 0);
-  if (Math.abs(ua - ub) > 1e-6) return ua < ub;
-  if (a.remaining.length !== b.remaining.length) return a.remaining.length < b.remaining.length;
-  return a.containers.length < b.containers.length;
 }
 
 function orderBoxes(boxes, s) {
@@ -269,9 +588,14 @@ function expandBoxes(cargoTypes) {
 
 /** One pass with one strategy over as many containers as it takes. */
 function buildPlan(boxes, spec, strategy, opts) {
+  return runOrder(orderBoxes(boxes, strategy), spec, strategy, opts);
+}
+
+/** One pass over boxes already in load order. */
+function runOrder(order, spec, strategy, opts) {
   const reasons = new Map(); // box → why it was left out (last attempt)
   const containers = [];
-  let remaining = orderBoxes(boxes, strategy);
+  let remaining = order;
   let containerCount = 0;
   while (remaining.length > 0 && containerCount < opts.maxContainers) {
     containerCount++;
@@ -286,38 +610,18 @@ function buildPlan(boxes, spec, strategy, opts) {
   return { containers, remaining, reasons };
 }
 
-/** Per container, keep the pass that loads the most volume, then continue. */
-function buildPlanPerContainer(boxes, spec, strategies, opts) {
-  const reasons = new Map();
-  const containers = [];
-  let remaining = boxes;
-  let containerCount = 0;
-  while (remaining.length > 0 && containerCount < opts.maxContainers) {
-    containerCount++;
-    let best = null;
-    for (const s of strategies) {
-      const why = new Map();
-      const result = packOneContainer(orderBoxes(remaining, s), spec, containerCount, s, why);
-      const loaded = result.placements.reduce((t, p) => t + p.L * p.W * p.H, 0);
-      if (!best || loaded > best.loaded + 1e-6) best = { result, loaded, why };
-    }
-    for (const [box, why] of best.why) reasons.set(box, why);
-    remaining = best.result.unplaced;
-    if (best.result.placements.length === 0) break;
-    containers.push(best.result.placements);
-    if (!opts.allowMultiContainer) break;
-  }
-  return { containers, remaining, reasons };
-}
-
 /** Turn a plan into the public result shape. */
 function finalize(plan, containerSpec) {
-  const containers = plan.containers.map((placements, i) => ({
-    containerId: `${containerSpec.id}-${i + 1}`,
-    containerSpec,
-    placements,
-    stats: computeStats(placements, containerSpec),
-  }));
+  const containers = plan.containers.map((placements, i) => {
+    // A refined plan can splice containers from different passes: renumber.
+    for (const p of placements) p.containerNum = i + 1;
+    return {
+      containerId: `${containerSpec.id}-${i + 1}`,
+      containerSpec,
+      placements,
+      stats: computeStats(placements, containerSpec),
+    };
+  });
 
   // Loading sequence: per container, physical load order is back of the
   // container first (door at +X), bottom before top; global seq spans containers.

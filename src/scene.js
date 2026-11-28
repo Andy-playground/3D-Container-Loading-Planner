@@ -186,8 +186,16 @@ function onResize() {
   renderer.setSize(w, h);
 }
 
+// While the view is covered (packing overlay), skip rendering: the canvas
+// keeps showing its last frame and the main thread stays free.
+let renderingPaused = false;
+export function setRenderingPaused(paused) {
+  renderingPaused = paused;
+}
+
 function animate() {
   requestAnimationFrame(animate);
+  if (renderingPaused) return;
   controls.update();
   processHover();
   if (activeTweens.length) {

@@ -1,14 +1,16 @@
 // Packer quality benchmark across industry scenarios.
 // Run: node bench/run.js [--seeds 8] [--only id,id] [--json out.json]
+//                         [--work 300e6] [--no-refine]
 //
 // For every scenario × seed it packs the cargo twice — the v3.2 single pass
-// (search: false) and the default search — checks both plans against every
-// loading rule, and compares them with a lower bound on the container count.
+// (search: false) and the default two-phase search — checks both plans
+// against every loading rule, and compares them with a lower bound on the
+// container count. --work sets the search budget, --no-refine skips phase 2.
 
 import { pack } from '../src/packer.js';
 import { getContainer } from '../src/containers.js';
 import { SCENARIOS, rng } from './scenarios.js';
-import { lowerBound } from './bounds.js';
+import { lowerBound } from '../src/bounds.js';
 import { validatePlan } from './validate.js';
 import { writeFileSync } from 'node:fs';
 
@@ -20,6 +22,8 @@ const arg = (name, def) => {
 const seeds = Number(arg('seeds', 8));
 const only = arg('only', null)?.split(',');
 const jsonOut = arg('json', null);
+const searchOpts = { refine: !args.includes('--no-refine') };
+if (arg('work', null)) searchOpts.searchWork = Number(arg('work'));
 
 const hash = (s) => [...s].reduce((h, ch) => (Math.imul(h, 31) + ch.charCodeAt(0)) | 0, 7);
 const cvol = (spec) => spec.internal.length * spec.internal.width * spec.internal.height;
@@ -49,10 +53,10 @@ for (const sc of SCENARIOS) {
 
     // Multi-container: how many containers does the plan need?
     const [legacy, tL] = timed(() => pack(cargo, spec, { search: false }));
-    const [search, tS] = timed(() => pack(cargo, spec));
+    const [search, tS] = timed(() => pack(cargo, spec, searchOpts));
     // One container: how much of the cargo gets in?
     const [legacy1] = timed(() => pack(cargo, spec, { search: false, allowMultiContainer: false }));
-    const [search1, tS1] = timed(() => pack(cargo, spec, { allowMultiContainer: false }));
+    const [search1, tS1] = timed(() => pack(cargo, spec, { ...searchOpts, allowMultiContainer: false }));
 
     for (const [name, res] of [['legacy', legacy], ['search', search], ['legacy-1', legacy1], ['search-1', search1]]) {
       const errs = validatePlan(cargo, spec, res);
@@ -77,7 +81,7 @@ for (const sc of SCENARIOS) {
     agg.fillL += loadedVol(legacy1) / oneMax;
     agg.fillS += loadedVol(search1) / oneMax;
     agg.tL += tL;
-    agg.tS += tS;
+    agg.tS += (tS + tS1) / 2; // average of the two modes
     agg.tMax = Math.max(agg.tMax, tS, tS1);
     if (search.containers.length > legacy.containers.length || loadedVol(search1) < loadedVol(legacy1) - 1e-6) {
       console.error(`✗ ${sc.id} seed ${s}: search worse than the single pass`);
